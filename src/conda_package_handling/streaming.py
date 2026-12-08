@@ -5,6 +5,7 @@ Exception-compatible adapter from conda_package_streaming.
 from __future__ import annotations
 
 import io
+import os
 import tarfile
 import zipfile
 from collections.abc import Generator
@@ -17,6 +18,8 @@ from conda_package_streaming.extract import exceptions as cps_exceptions
 from conda_package_streaming.extract import extract_stream, package_streaming
 
 from . import exceptions
+
+_HAS_TAR_FILTER = hasattr(tarfile, "tar_filter")
 
 
 def _stream_components(
@@ -73,6 +76,78 @@ def _extract(filename: str | Path, dest_dir: str | Path, components: list[str]):
             raise exceptions.CaseInsensitiveFileSystemError(filename, dest_dir) from e
         except (OSError, TarError, BadZipFile) as e:
             raise exceptions.InvalidArchiveError(filename, f"failed with error: {str(e)}") from e
+
+
+def _extract_verified(
+    filename: str | Path,
+    dest_dir: str | Path,
+    components: list[str],
+    hardlinks: dict[str, str],
+):
+    """
+    Extract a package whose payload passed ``validate.check_payload``.
+
+    ``hardlinks`` maps payload hardlink member paths to the path of the
+    regular file that ultimately holds their bytes (as resolved by
+    ``validate``). Those members are created as real hardlinks (shared inode)
+    after everything else was extracted, so links pointing to later members
+    or to other hardlinks work.
+
+    Internal. Same exception compatibility as ``_extract``.
+    """
+    dest_dir = os.path.realpath(dest_dir)
+    deferred: list[tuple[str, str]] = []
+
+    def is_within_dest_dir(name):
+        abs_target = os.path.realpath(os.path.join(dest_dir, name))
+        prefix = os.path.commonpath((dest_dir, abs_target))
+        return prefix == dest_dir
+
+    for component, stream in zip(
+        components, _stream_components(filename, components, dest_dir=dest_dir)
+    ):
+        try:
+            for tar_file, _ in stream:
+                # careful not to seek backwards
+                def checked_members():
+                    # from conda_package_streaming.extract:extract_stream
+                    for member in tar_file:
+                        # payload hardlinks only occur in the pkg component
+                        target = hardlinks.get(member.name) if component == "pkg" else None
+                        if target is not None:
+                            # create below, once every regular file exists
+                            deferred.append((member.name, target))
+                            continue
+                        if not is_within_dest_dir(member.name):
+                            raise cps_exceptions.SafetyError(
+                                f"contains unsafe path: {member.name}"
+                            )
+                        yield member
+
+                tar_args = {"path": dest_dir, "members": checked_members()}
+                if _HAS_TAR_FILTER:
+                    tar_args["filter"] = "fully_trusted"
+                tar_file.extractall(**tar_args)
+
+                # next iteraton of for loop raises GeneratorExit in stream
+                # see comments in conda_package_streaming.extract:extract_stream
+                stream.close()
+        except cps_exceptions.CaseInsensitiveFileSystemError as e:
+            raise exceptions.CaseInsensitiveFileSystemError(filename, dest_dir) from e
+        except (OSError, TarError, BadZipFile) as e:
+            raise exceptions.InvalidArchiveError(filename, f"failed with error: {str(e)}") from e
+
+    for name, target in deferred:
+        link_path = os.path.join(dest_dir, name)
+        parent = os.path.dirname(link_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        try:
+            os.link(os.path.join(dest_dir, target), link_path)
+        except OSError as e:
+            raise exceptions.InvalidArchiveError(
+                filename, f"failed to create hardlink {name}: {str(e)}"
+            ) from e
 
 
 def _list(filename: str, components: list[str], verbose=True):

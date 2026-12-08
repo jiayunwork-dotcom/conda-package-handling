@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import platform
@@ -17,6 +19,7 @@ import pytest
 import conda_package_handling
 import conda_package_handling.tarball
 from conda_package_handling import api, exceptions
+from conda_package_handling.validate import check_payload
 
 
 this_dir = os.path.dirname(__file__)
@@ -39,9 +42,76 @@ def _write_package_dir(prefix: Path | str, files: dict[str, str]):
         path.write_text(content, encoding="utf-8")
 
 
-def _component_member_paths(
-    extract_dir: Path, conda_path: Path | str, component: str
-) -> set[str]:
+def _manifest_entry(path: str, data: bytes):
+    """A well-formed info/paths.json entry for a payload file."""
+    return {
+        "_path": path,
+        "path_type": "hardlink",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_in_bytes": len(data),
+    }
+
+
+def _build_payload_tar_bz2(
+    dest,
+    files: dict[str, bytes],
+    hardlinks: dict[str, str] | None = None,
+    manifest_entries=None,
+    manifest_obj=None,
+    extra_members=(),
+    write_manifest=True,
+):
+    """Write a .tar.bz2 package with an info/paths.json manifest at ``dest``.
+
+    ``files`` maps payload paths to their bytes; ``hardlinks`` maps payload
+    paths to tar hardlink targets (added after the regular files, so links may
+    point forwards, backwards or at other links). By default a matching
+    manifest is generated; pass ``manifest_entries`` or ``manifest_obj`` to
+    write a non-matching one, and ``extra_members`` for additional members of
+    any type.
+    """
+    hardlinks = hardlinks or {}
+    if manifest_obj is None:
+        if manifest_entries is None:
+            manifest_entries = [_manifest_entry(path, data) for path, data in files.items()]
+            for path, target in hardlinks.items():
+                seen = set()
+                while target in hardlinks and target not in seen:
+                    seen.add(target)
+                    target = hardlinks[target]
+                manifest_entries.append(_manifest_entry(path, files.get(target, b"")))
+        manifest_obj = {"paths_version": 1, "paths": manifest_entries}
+    manifest = json.dumps(manifest_obj).encode()
+    with tarfile.open(dest, "w:bz2") as tf:
+        if write_manifest:
+            member = tarfile.TarInfo("info/paths.json")
+            member.size = len(manifest)
+            tf.addfile(member, io.BytesIO(manifest))
+        for path, data in files.items():
+            member = tarfile.TarInfo(path)
+            member.size = len(data)
+            tf.addfile(member, io.BytesIO(data))
+        for path, target in hardlinks.items():
+            member = tarfile.TarInfo(path)
+            member.type = tarfile.LNKTYPE
+            member.linkname = target
+            tf.addfile(member)
+        for member in extra_members:
+            tf.addfile(member)
+
+
+def _corrupt(path):
+    """Flip bits at several offsets, guaranteeing payload content changes."""
+    size = os.path.getsize(path)
+    with open(path, "r+b") as f:
+        for offset in (size // 4, size // 2, (3 * size) // 4):
+            f.seek(offset)
+            byte = f.read(1)
+            f.seek(offset)
+            f.write(bytes([byte[0] ^ 0xFF]))
+
+
+def _component_member_paths(extract_dir: Path, conda_path: Path | str, component: str) -> set[str]:
     """Return member paths from one .conda inner tarball.
 
     Extracts only ``component`` (``"info"`` or ``"pkg"``) from ``conda_path``
@@ -324,6 +394,189 @@ def test_api_transmute_conda_v2_to_tarball(testing_workdir):
         assert (mtime2 == mtime) != force
 
 
+@pytest.mark.parametrize("ext", [".tar.bz2", ".conda"])
+def test_api_extract_verify_payload(testing_workdir, ext):
+    package = os.path.join(data_dir, test_package_name + ext)
+    dest = os.path.join(testing_workdir, "extracted")
+    api.extract(package, dest, verify_payload=True)
+    assert os.path.isfile(os.path.join(dest, "info", "index.json"))
+    assert os.path.isfile(
+        os.path.join(dest, "lib", "python3.7", "site-packages", "mock", "__init__.py")
+    )
+
+
+@pytest.mark.parametrize("ext", [".tar.bz2", ".conda"])
+def test_api_extract_verify_payload_rejects_corrupt(testing_workdir, ext):
+    package = os.path.join(testing_workdir, test_package_name + ext)
+    shutil.copy2(os.path.join(data_dir, test_package_name + ext), package)
+    _corrupt(package)
+    with pytest.raises(exceptions.InvalidArchiveError):
+        api.extract(package, os.path.join(testing_workdir, "out"), verify_payload=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="windows and hardlinks are not great")
+@pytest.mark.parametrize("ext", [".tar.bz2", ".conda"])
+def test_api_extract_verify_payload_preserves_hardlinks(testing_workdir, ext):
+    # lib/a.txt -> lib/b.txt -> lib/c.txt: a forward reference and a chain;
+    # rootlink.txt -> root.txt: a hardlink at the root of the archive
+    files = {"lib/c.txt": b"hello", "lib/d.txt": b"other", "root.txt": b"root"}
+    hardlinks = {
+        "lib/a.txt": "lib/b.txt",
+        "lib/b.txt": "lib/c.txt",
+        "rootlink.txt": "root.txt",
+    }
+    tar_path = os.path.join(testing_workdir, "hl-1.0-0.tar.bz2")
+    _build_payload_tar_bz2(tar_path, files, hardlinks)
+    if ext == ".conda":
+        package = os.path.join(testing_workdir, "hl-1.0-0.conda")
+        assert api.transmute(tar_path, ".conda", testing_workdir, zstd_compress_level=3) == {}
+    else:
+        package = tar_path
+
+    dest = os.path.join(testing_workdir, "out")
+    api.extract(package, dest, verify_payload=True)
+
+    stats = {name: os.stat(os.path.join(dest, "lib", f"{name}.txt")) for name in "abcd"}
+    # the whole chain shares one inode
+    assert stats["a"].st_ino == stats["b"].st_ino == stats["c"].st_ino
+    assert stats["c"].st_nlink == 3
+    # unrelated file does not
+    assert stats["d"].st_ino != stats["c"].st_ino
+    assert stats["d"].st_nlink == 1
+    # root-level hardlink shares the target's inode
+    root = os.stat(os.path.join(dest, "root.txt"))
+    rootlink = os.stat(os.path.join(dest, "rootlink.txt"))
+    assert root.st_ino == rootlink.st_ino
+    assert root.st_nlink == 2
+
+
+@pytest.mark.parametrize("in_ext,out_ext", [(".tar.bz2", ".conda"), (".conda", ".tar.bz2")])
+def test_api_transmute_verify_payload(testing_workdir, in_ext, out_ext):
+    package = os.path.join(data_dir, test_package_name + in_ext)
+    kw = {"zstd_compress_level": 3} if out_ext == ".conda" else {}
+    assert api.transmute(package, out_ext, testing_workdir, verify_payload=True, **kw) == {}
+    converted = os.path.join(testing_workdir, test_package_name + out_ext)
+    assert os.path.isfile(converted)
+    # both packages verify, with identical digest dicts
+    assert check_payload(converted) == check_payload(package)
+
+
+def test_api_transmute_verify_payload_bad_extension(testing_workdir):
+    package = os.path.join(data_dir, test_package_name + ".tar.bz2")
+    with pytest.raises(ValueError):
+        api.transmute(package, ".rar", testing_workdir, verify_payload=True)
+    with pytest.raises(ValueError):
+        api.transmute("pinkie.rar", ".conda", testing_workdir, verify_payload=True)
+
+
+def test_api_transmute_verify_payload_mismatch(tmpdir, mocker):
+    # the converted package must verify to the same payload as the source
+    from conda_package_handling import validate
+
+    package = os.path.join(data_dir, test_package_name + ".tar.bz2")
+    source = validate._verify_payload(package)
+    mocker.patch(
+        "conda_package_handling.validate._verify_payload",
+        side_effect=[source, validate._VerifiedPayload({}, {})],
+    )
+    with pytest.raises(exceptions.InvalidArchiveError):
+        api.transmute(package, ".conda", str(tmpdir), verify_payload=True, zstd_compress_level=3)
+    # nothing was published
+    assert os.listdir(str(tmpdir)) == []
+
+
+def test_api_extract_verify_payload_unsafe_info_member(testing_workdir):
+    # info/ members are not payload-checked, but extraction still refuses
+    # members that would land outside dest_dir
+    evil = tarfile.TarInfo("info/../../evil.txt")
+    evil.size = 4
+    package = os.path.join(testing_workdir, "evil-1.0-0.tar.bz2")
+    _build_payload_tar_bz2(package, {"lib/c.txt": b"hello"}, extra_members=[evil])
+    assert check_payload(package)  # payload itself is fine
+    with pytest.raises(exceptions.InvalidArchiveError):
+        api.extract(package, os.path.join(testing_workdir, "out"), verify_payload=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="windows and hardlinks are not great")
+def test_api_extract_verify_payload_hardlink_failure(tmpdir, mocker):
+    tar_path = os.path.join(str(tmpdir), "hl-1.0-0.tar.bz2")
+    _build_payload_tar_bz2(tar_path, {"lib/c.txt": b"hello"}, {"lib/a.txt": "lib/c.txt"})
+    mocker.patch("conda_package_handling.streaming.os.link", side_effect=OSError("cannot link"))
+    with pytest.raises(exceptions.InvalidArchiveError):
+        api.extract(tar_path, os.path.join(str(tmpdir), "out"), verify_payload=True)
+
+
+@pytest.mark.parametrize("out_ext", [".conda", ".tar.bz2"])
+def test_api_transmute_verify_payload_existing_target(testing_workdir, out_ext):
+    in_ext = ".conda" if out_ext == ".tar.bz2" else ".tar.bz2"
+    package = os.path.join(data_dir, test_package_name + in_ext)
+    out_folder = os.path.join(testing_workdir, "out")
+    os.makedirs(out_folder)
+    kw = {"zstd_compress_level": 3} if out_ext == ".conda" else {}
+    assert api.transmute(package, out_ext, out_folder, verify_payload=True, **kw) == {}
+    target = os.path.join(out_folder, test_package_name + out_ext)
+    contents = Path(target).read_bytes()
+
+    # a second run refuses to clobber the target, which stays untouched
+    with pytest.raises(FileExistsError):
+        api.transmute(package, out_ext, out_folder, verify_payload=True, **kw)
+    assert Path(target).read_bytes() == contents
+    # no temporary files or directories left behind
+    assert os.listdir(out_folder) == [test_package_name + out_ext]
+
+
+@pytest.mark.parametrize("out_ext", [".conda", ".tar.bz2"])
+def test_api_transmute_verify_payload_rejects_corrupt(testing_workdir, out_ext):
+    in_ext = ".conda" if out_ext == ".tar.bz2" else ".tar.bz2"
+    package = os.path.join(testing_workdir, test_package_name + in_ext)
+    shutil.copy2(os.path.join(data_dir, test_package_name + in_ext), package)
+    _corrupt(package)
+    out_folder = os.path.join(testing_workdir, "out")
+    os.makedirs(out_folder)
+    kw = {"zstd_compress_level": 3} if out_ext == ".conda" else {}
+    with pytest.raises(exceptions.InvalidArchiveError):
+        api.transmute(package, out_ext, out_folder, verify_payload=True, **kw)
+    # the failed run did not leave a target behind
+    assert not os.path.exists(os.path.join(out_folder, test_package_name + out_ext))
+    assert os.listdir(out_folder) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="windows and hardlinks are not great")
+def test_api_transmute_verify_payload_preserves_hardlink_groups(testing_workdir):
+    # lib/e.txt has the same content as the a/b/c chain but is its own file
+    files = {"lib/c.txt": b"hello", "lib/d.txt": b"other", "lib/e.txt": b"hello"}
+    hardlinks = {"lib/a.txt": "lib/b.txt", "lib/b.txt": "lib/c.txt"}
+    tar_path = os.path.join(testing_workdir, "hl-1.0-0.tar.bz2")
+    _build_payload_tar_bz2(tar_path, files, hardlinks)
+
+    # .tar.bz2 -> .conda -> .tar.bz2, verifying both packages each time
+    assert (
+        api.transmute(
+            tar_path, ".conda", testing_workdir, verify_payload=True, zstd_compress_level=3
+        )
+        == {}
+    )
+    conda_path = os.path.join(testing_workdir, "hl-1.0-0.conda")
+    roundtrip_dir = os.path.join(testing_workdir, "roundtrip")
+    os.makedirs(roundtrip_dir)
+    assert api.transmute(conda_path, ".tar.bz2", roundtrip_dir, verify_payload=True) == {}
+
+    for package in (
+        conda_path,
+        os.path.join(roundtrip_dir, "hl-1.0-0.tar.bz2"),
+    ):
+        assert check_payload(package) == check_payload(tar_path)
+        dest = TemporaryDirectory()
+        api.extract(package, dest.name, verify_payload=True)
+        stats = {name: os.stat(os.path.join(dest.name, "lib", f"{name}.txt")) for name in "abcde"}
+        # paths that shared a regular file still share one; others don't
+        assert stats["a"].st_ino == stats["b"].st_ino == stats["c"].st_ino
+        assert stats["c"].st_nlink == 3
+        assert stats["d"].st_ino != stats["c"].st_ino
+        assert stats["e"].st_ino != stats["c"].st_ino
+        dest.cleanup()
+
+
 def test_warning_when_bundling_no_metadata(testing_workdir):
     pass
 
@@ -586,11 +839,7 @@ def test_zstd_pledged_size(testing_workdir):
     )
 
     with zipfile.ZipFile(output_conda) as conda_zip:
-        components = [
-            name
-            for name in conda_zip.namelist()
-            if name.endswith(".tar.zst")
-        ]
+        components = [name for name in conda_zip.namelist() if name.endswith(".tar.zst")]
         assert len(components) == 2
 
         for component in components:

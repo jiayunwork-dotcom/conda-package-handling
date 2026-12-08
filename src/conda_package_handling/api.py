@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import errno as _errno
 import functools as _functools
 import os as _os
+import shutil as _shutil
+import tempfile as _tempfile
 import warnings as _warnings
 from glob import glob as _glob
 
 # expose these two exceptions as part of the API.  Everything else should feed into these.
 from .exceptions import ConversionError, InvalidArchiveError  # NOQA
 from .interface import AbstractBaseFormat
+from .streaming import _extract_verified
 from .tarball import CondaTarBZ2 as _CondaTarBZ2
 from .utils import ensure_list, is_info_member_path
 from .utils import get_executor as _get_executor
@@ -56,7 +60,7 @@ def get_default_extracted_folder(in_file, abspath=True):
     return dirname
 
 
-def extract(fn, dest_dir=None, components=None, prefix=None):
+def extract(fn, dest_dir=None, components=None, prefix=None, verify_payload=False):
     if dest_dir:
         if _os.path.isabs(dest_dir) and prefix:
             raise ValueError(
@@ -74,6 +78,24 @@ def extract(fn, dest_dir=None, components=None, prefix=None):
 
     if not _os.path.isdir(dest_dir):
         _os.makedirs(dest_dir)
+
+    if verify_payload:
+        # verify the payload against info/paths.json, then extract the whole
+        # package keeping hardlinks as hardlinks (shared inode)
+        from .validate import _verify_payload
+
+        payload = _verify_payload(fn)
+        hardlinks = {
+            path: representative
+            for path, representative in payload.representatives.items()
+            if path != representative
+        }
+        if str(fn).endswith(".conda"):
+            components = ensure_list(components) or ["info", "pkg"]
+        else:
+            components = ["pkg"]
+        _extract_verified(fn, dest_dir, components, hardlinks)
+        return
 
     for format in SUPPORTED_EXTENSIONS.values():
         if format.supported(fn):
@@ -189,9 +211,85 @@ def _convert(
     return fn, out_fn, errors
 
 
-def transmute(in_file, out_ext, out_folder=None, processes=1, **kw):
+def _convert_verified(
+    fn,
+    out_ext,
+    out_folder,
+    zstd_compress_level=None,
+    zstd_compress_threads=None,
+    **kw,
+):
+    """
+    Convert a single local package to the other format, verifying the payload
+    of both the source and the converted package against their manifests.
+
+    Returns {} on success. Raises InvalidArchiveError if either package fails
+    verification or their payloads differ, and FileExistsError if the target
+    already exists (or was published by a concurrent caller); the target is
+    never modified or left behind by a failed run.
+    """
+    # allow package to work in degraded mode when zstd is not available
+    import conda_package_streaming.transmute
+
+    from .validate import _verify_payload
+
+    basename = get_default_extracted_folder(fn, abspath=False)
+    if not basename:
+        raise ValueError(
+            f"Input file {fn} doesn't have a supported extension ({SUPPORTED_EXTENSIONS})"
+        )
+    if out_ext not in SUPPORTED_EXTENSIONS:
+        raise ValueError(
+            f"Didn't recognize extension '{out_ext}'.  Supported extensions are: "
+            f"{list(SUPPORTED_EXTENSIONS.keys())}"
+        )
+    out_fn = str(_os.path.join(out_folder, basename + out_ext))
+    if _os.path.lexists(out_fn):
+        raise FileExistsError(
+            _errno.EEXIST, "Target package already exists; not overwriting", out_fn
+        )
+
+    source = _verify_payload(fn)
+
+    # convert into a temporary directory on the same filesystem, then publish
+    # atomically and without clobbering, so a failed or concurrent run never
+    # leaves or modifies the target
+    tmpdir = _tempfile.mkdtemp(prefix=f".{basename}-", dir=out_folder)
+    try:
+        if out_ext == ".conda":
+            zstd_compress_level, zstd_compress_threads = _translate_zstd_level_threads(  # type: ignore
+                zstd_compress_level, zstd_compress_threads
+            )
+            conda_package_streaming.transmute.transmute(
+                fn,
+                tmpdir,
+                is_info=is_info_member_path,
+                compression_level=zstd_compress_level,
+                compression_threads=zstd_compress_threads,
+            )
+        else:
+            conda_package_streaming.transmute.transmute_tar_bz2(fn, tmpdir)
+
+        converted = _verify_payload(_os.path.join(tmpdir, basename + out_ext))
+        if converted != source:
+            raise InvalidArchiveError(
+                fn, "Converted package payload does not match the source package"
+            )
+
+        # fails with FileExistsError if the target appeared in the meantime
+        _os.link(_os.path.join(tmpdir, basename + out_ext), out_fn)
+    finally:
+        _shutil.rmtree(tmpdir, ignore_errors=True)
+
+    return {}
+
+
+def transmute(in_file, out_ext, out_folder=None, processes=1, verify_payload=False, **kw):
     if not out_folder:
         out_folder = _os.path.dirname(in_file) or _os.getcwd()
+
+    if verify_payload:
+        return _convert_verified(in_file, out_ext, out_folder, **kw)
 
     flist = set(_glob(in_file))
     for in_ext in SUPPORTED_EXTENSIONS:
